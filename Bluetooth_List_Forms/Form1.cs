@@ -137,10 +137,7 @@ namespace Bluetooth_List_Forms
         #endregion
 
         #region Send File
-        int selected;
-        private string selectedFilePath;
-        private Thread thrsend;
-        private void button3_Click(object sender, EventArgs e)
+        private async void button3_Click(object sender, EventArgs e)
         {
             if (this.listViewDevices.SelectedIndices.Count == 0)
             {
@@ -148,6 +145,7 @@ namespace Bluetooth_List_Forms
                 return;
             }
 
+            string filePath;
             using (OpenFileDialog openFileDialog = new OpenFileDialog())
             {
                 if (openFileDialog.ShowDialog(this) != DialogResult.OK)
@@ -155,40 +153,197 @@ namespace Bluetooth_List_Forms
                     return;
                 }
 
-                selectedFilePath = openFileDialog.FileName;
+                filePath = openFileDialog.FileName;
             }
 
-            selected = listViewDevices.SelectedIndices[0];
-            this.thrsend = new Thread(new ThreadStart(sendfile));
-            this.thrsend.Start();
+            BluetoothDeviceInfo device = devices[listViewDevices.SelectedIndices[0]];
+            button3.Enabled = false;
+            progressBar1.Value = 0;
+
+            // Progress<T> automatically marshals callbacks onto the WinForms UI thread
+            IProgress<int> progress = new Progress<int>(percent =>
+            {
+                progressBar1.Value = percent;
+            });
+
+            try
+            {
+                string errorMessage = await Task.Run(() => SendFileWithProgress(device, filePath, progress));
+                if (errorMessage != null)
+                {
+                    System.Diagnostics.Debug.WriteLine(errorMessage);
+                    MessageBox.Show($"Failed to send file: {errorMessage}");
+                }
+                else
+                {
+                    MessageBox.Show("File sent successfully.");
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex.ToString());
+                MessageBox.Show($"Failed to send file: {ex.Message}");
+            }
+            finally
+            {
+                button3.Enabled = true;
+            }
         }
 
-        private void sendfile()
+        private string SendFileWithProgress(BluetoothDeviceInfo device, string filePath, IProgress<int> progress)
         {
-            BluetoothDeviceInfo device = devices[selected];
-            string filePath = selectedFilePath;
-
-            // Query live SDP records to check if OBEX Object Push (0x1105) is currently listening
             device.Refresh();
             var records = device.GetServiceRecords(BluetoothService.ObexObjectPush);
             if (records.Length == 0)
             {
-                MessageBox.Show($"'{device.DeviceName}' is not accepting Bluetooth file transfers. " +
-                                "Ensure it is in range and 'Receive files' is open on the target device.");
-                return;
+                return $"'{device.DeviceName}' is not accepting Bluetooth file transfers. " +
+                       "Ensure it is in range and 'Receive files' is open on the target device.";
             }
 
-            string fileName = Uri.EscapeDataString(Path.GetFileName(filePath));
-            Uri uri = new Uri($"obex-push://{device.DeviceAddress}/{fileName}");
-            ObexWebRequest request = new ObexWebRequest(uri);
-            request.ReadFile(filePath);
+            FileInfo fileInfo = new FileInfo(filePath);
+            uint fileLength = (uint)fileInfo.Length;
+            byte[] nameBytes = Encoding.BigEndianUnicode.GetBytes(Path.GetFileName(filePath) + "\0");
 
-            using (ObexWebResponse response = (ObexWebResponse)request.GetResponse())
+            using (BluetoothClient client = new BluetoothClient())
             {
-                // Optionally inspect response.StatusCode
+                client.Connect(new BluetoothEndPoint(device.DeviceAddress, BluetoothService.ObexObjectPush));
+
+                using (Stream stream = client.GetStream())
+                {
+                    // 1. OBEX CONNECT (version 1.0, max packet 8192 bytes)
+                    byte[] connectPacket = { 0x80, 0x00, 0x07, 0x10, 0x00, 0x20, 0x00 };
+                    stream.Write(connectPacket, 0, connectPacket.Length);
+
+                    ushort remoteMaxPacket;
+                    if (ReadObexResponse(stream, out remoteMaxPacket) != 0xA0)
+                    {
+                        return "OBEX CONNECT rejected by target device.";
+                    }
+
+                    // 2. OBEX PUT initial headers: Name (0x01) + Length (0xC3)
+                    int nameHeaderLen = 3 + nameBytes.Length;
+                    int initPacketLen = 3 + nameHeaderLen + 5;
+                    byte[] initPacket = new byte[initPacketLen];
+                    initPacket[0] = 0x02; // PUT (non-final)
+                    initPacket[1] = (byte)(initPacketLen >> 8);
+                    initPacket[2] = (byte)initPacketLen;
+                    initPacket[3] = 0x01; // Name header
+                    initPacket[4] = (byte)(nameHeaderLen >> 8);
+                    initPacket[5] = (byte)nameHeaderLen;
+                    Buffer.BlockCopy(nameBytes, 0, initPacket, 6, nameBytes.Length);
+
+                    int lenOffset = 6 + nameBytes.Length;
+                    initPacket[lenOffset] = 0xC3; // Length header
+                    initPacket[lenOffset + 1] = (byte)(fileLength >> 24);
+                    initPacket[lenOffset + 2] = (byte)(fileLength >> 16);
+                    initPacket[lenOffset + 3] = (byte)(fileLength >> 8);
+                    initPacket[lenOffset + 4] = (byte)fileLength;
+
+                    stream.Write(initPacket, 0, initPacket.Length);
+                    byte initResp = ReadObexResponse(stream, out _);
+                    if (initResp != 0x90 && initResp != 0xA0)
+                    {
+                        return $"OBEX PUT header rejected (0x{initResp:X2}).";
+                    }
+
+                    // 3. Stream file body in OBEX chunks and report percentage
+                    int maxChunkSize = Math.Min((int)remoteMaxPacket, 8192) - 6;
+                    byte[] packet = new byte[maxChunkSize + 6];
+                    long totalSent = 0;
+
+                    using (FileStream fs = File.OpenRead(filePath))
+                    {
+                        bool isFinal;
+                        do
+                        {
+                            int bytesRead = fs.Read(packet, 6, maxChunkSize);
+                            if (bytesRead == 0 && fileInfo.Length > 0)
+                            {
+                                return "Unexpected end of file.";
+                            }
+
+                            totalSent += bytesRead;
+                            isFinal = totalSent >= fileInfo.Length;
+
+                            int packetLen = 6 + bytesRead;
+                            int bodyHeaderLen = 3 + bytesRead;
+                            packet[0] = isFinal ? (byte)0x82 : (byte)0x02; // PUT Final vs PUT
+                            packet[1] = (byte)(packetLen >> 8);
+                            packet[2] = (byte)packetLen;
+                            packet[3] = isFinal ? (byte)0x49 : (byte)0x48; // End-of-Body vs Body
+                            packet[4] = (byte)(bodyHeaderLen >> 8);
+                            packet[5] = (byte)bodyHeaderLen;
+
+                            stream.Write(packet, 0, packetLen);
+
+                            byte putResp = ReadObexResponse(stream, out _);
+                            byte expected = isFinal ? (byte)0xA0 : (byte)0x90;
+                            if (putResp != expected)
+                            {
+                                return $"OBEX PUT failed with status 0x{putResp:X2}.";
+                            }
+
+                            int percent = fileInfo.Length == 0 ? 100 : (int)(totalSent * 100 / fileInfo.Length);
+                            progress.Report(percent);
+                        }
+                        while (!isFinal);
+                    }
+
+                    // 4. OBEX DISCONNECT
+                    byte[] disconnectPacket = { 0x81, 0x00, 0x03 };
+                    stream.Write(disconnectPacket, 0, disconnectPacket.Length);
+                    ReadObexResponse(stream, out _);
+                }
             }
+
+            return null;
         }
 
+        private static byte ReadObexResponse(Stream stream, out ushort remoteMaxPacket)
+        {
+            remoteMaxPacket = 1024;
+            byte[] header = new byte[3];
+            if (!ReadExact(stream, header, 3))
+            {
+                return 0x00;
+            }
+
+            int packetLength = (header[1] << 8) | header[2];
+            if (packetLength < 3)
+            {
+                return 0x00;
+            }
+
+            byte[] payload = new byte[packetLength - 3];
+            if (payload.Length > 0 && !ReadExact(stream, payload, payload.Length))
+            {
+                return 0x00;
+            }
+
+            if (payload.Length >= 4)
+            {
+                remoteMaxPacket = (ushort)((payload[2] << 8) | payload[3]);
+            }
+
+            return header[0];
+        }
+
+        private static bool ReadExact(Stream stream, byte[] buffer, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int read = stream.Read(buffer, offset, count - offset);
+                if (read == 0)
+                {
+                    return false;
+                }
+
+                offset += read;
+            }
+
+            return true;
+        }
         #endregion
 
         #region Exit
