@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -135,16 +136,28 @@ namespace Bluetooth_List_Forms
 
         #endregion
 
-        #region Send File (Don't forget to change location in request.ReadFile(**Here**) in sendFile() method )
+        #region Send File
         int selected;
+        private string selectedFilePath;
         private Thread thrsend;
         private void button3_Click(object sender, EventArgs e)
         {
-            if(this.listViewDevices.SelectedIndices[0] == -1)
+            if (this.listViewDevices.SelectedIndices.Count == 0)
             {
                 MessageBox.Show("Please select a device.");
                 return;
             }
+
+            using (OpenFileDialog openFileDialog = new OpenFileDialog())
+            {
+                if (openFileDialog.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
+
+                selectedFilePath = openFileDialog.FileName;
+            }
+
             selected = listViewDevices.SelectedIndices[0];
             this.thrsend = new Thread(new ThreadStart(sendfile));
             this.thrsend.Start();
@@ -152,13 +165,28 @@ namespace Bluetooth_List_Forms
 
         private void sendfile()
         {
-            int index = selected;
-            InTheHand.Net.BluetoothAddress address = devices[index].DeviceAddress;
-            System.Uri uri = new Uri("obex://" + address.ToString() + "/" + "sample.txt");  //Change it to your file name
+            BluetoothDeviceInfo device = devices[selected];
+            string filePath = selectedFilePath;
+
+            // Query live SDP records to check if OBEX Object Push (0x1105) is currently listening
+            device.Refresh();
+            var records = device.GetServiceRecords(BluetoothService.ObexObjectPush);
+            if (records.Length == 0)
+            {
+                MessageBox.Show($"'{device.DeviceName}' is not accepting Bluetooth file transfers. " +
+                                "Ensure it is in range and 'Receive files' is open on the target device.");
+                return;
+            }
+
+            string fileName = Uri.EscapeDataString(Path.GetFileName(filePath));
+            Uri uri = new Uri($"obex-push://{device.DeviceAddress}/{fileName}");
             ObexWebRequest request = new ObexWebRequest(uri);
-            request.ReadFile("c:\\users\\chinmay\\sample.txt"); // Chnage it to your File Path
-            ObexWebResponse response = (ObexWebResponse)request.GetResponse();
-            response.Close();
+            request.ReadFile(filePath);
+
+            using (ObexWebResponse response = (ObexWebResponse)request.GetResponse())
+            {
+                // Optionally inspect response.StatusCode
+            }
         }
 
         #endregion
