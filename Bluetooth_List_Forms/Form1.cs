@@ -26,22 +26,82 @@ namespace Bluetooth_List_Forms
 
         private BluetoothDeviceInfo[] devices;  
         // Contains list of all devices -> newly discovered + previous connected ;
+        private BluetoothDeviceInfo connectedDevice;
 
         #region Find Devices
-        private void button1_Click(object sender, EventArgs e)
+        private async void button1_Click(object sender, EventArgs e)
         {
+            connectedDevice = null;
+            button1.Enabled = false;
+            button2.Enabled = false;
+            button3.Enabled = false;
             listViewDevices.Items.Clear();
-            BluetoothClient client = new BluetoothClient(); //Create an Instance 
-            //var devicesList = new List<Devices>();
-            devices = client.DiscoverDevices();         // find all devices in vicinity + also previosusly remembered device
-            foreach (var device in devices)
-            {
 
-                var row = new string[] { device.DeviceName, device.DeviceAddress.ToString() };
-                var lvi = new ListViewItem(row);
-                listViewDevices.Items.Add(lvi);         // Add them to ListView
+            progressBar1.Style = ProgressBarStyle.Marquee;
+            progressBar1.MarqueeAnimationSpeed = 30;
+            labelTransferStatus.Text = "Searching for Bluetooth devices...";
+
+            try
+            {
+                devices = await Task.Run(() =>
+                {
+                    using (BluetoothClient client = new BluetoothClient())
+                    {
+                        return client.DiscoverDevices();         // find all devices in vicinity + also previously remembered device
+                    }
+                });
+
+                listViewDevices.BeginUpdate();
+                try
+                {
+                    foreach (var device in devices)
+                    {
+                        var row = new string[] { device.DeviceName, device.DeviceAddress.ToString() };
+                        var lvi = new ListViewItem(row);
+                        listViewDevices.Items.Add(lvi);         // Add them to ListView
+                    }
+                }
+                finally
+                {
+                    listViewDevices.EndUpdate();
+                }
             }
-            
+            catch (Exception ex)
+            {
+                devices = null;
+                System.Diagnostics.Debug.WriteLine(ex.ToString());
+                MessageBox.Show($"Failed to find devices: {ex.Message}");
+            }
+            finally
+            {
+                progressBar1.MarqueeAnimationSpeed = 0;
+                progressBar1.Style = ProgressBarStyle.Blocks;
+                progressBar1.Value = 0;
+                labelTransferStatus.Text = string.Empty;
+                button1.Enabled = true;
+                UpdateButtonStates();
+            }
+        }
+
+        private void listViewDevices_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateButtonStates();
+        }
+
+        private void UpdateButtonStates()
+        {
+            bool hasDevices = devices != null && devices.Length > 0;
+            button2.Enabled = hasDevices;
+
+            if (listViewDevices.SelectedIndices.Count > 0 && connectedDevice != null)
+            {
+                BluetoothDeviceInfo selectedDevice = devices[listViewDevices.SelectedIndices[0]];
+                button3.Enabled = Equals(selectedDevice.DeviceAddress, connectedDevice.DeviceAddress);
+            }
+            else
+            {
+                button3.Enabled = false;
+            }
         }
         #endregion
 
@@ -61,27 +121,42 @@ namespace Bluetooth_List_Forms
         {
             if (listViewDevices.SelectedItems.Count > 0)
             {
-                EventHandler<BluetoothWin32AuthenticationEventArgs> authHandler = new EventHandler<BluetoothWin32AuthenticationEventArgs>(handleAuthRequests);
-                BluetoothWin32Authentication authenticator = new BluetoothWin32Authentication(authHandler);
-
                 BluetoothDeviceInfo selectedDevice = devices[listViewDevices.SelectedIndices[0]];
+                selectedDevice.Refresh();
+
+                if (selectedDevice.Authenticated)
+                {
+                    connectedDevice = selectedDevice;
+                    UpdateButtonStates();
+                    MessageBox.Show(String.Format("Connected to {0}!", selectedDevice.DeviceName));
+                    return;
+                }
+
                 if (MessageBox.Show(String.Format("Would you like to attempt to pair with {0}?", selectedDevice.DeviceName), "Pair Device", MessageBoxButtons.YesNo) == DialogResult.Yes)
                 {
-                    if (BluetoothSecurity.PairRequest(selectedDevice.DeviceAddress, null))
+                    EventHandler<BluetoothWin32AuthenticationEventArgs> authHandler = new EventHandler<BluetoothWin32AuthenticationEventArgs>(handleAuthRequests);
+                    using (BluetoothWin32Authentication authenticator = new BluetoothWin32Authentication(authHandler))
                     {
-                        MessageBox.Show("We paired!");
-                    }
-                    else
-                    {
-                        MessageBox.Show("Failed to pair!");
+                        if (BluetoothSecurity.PairRequest(selectedDevice.DeviceAddress, null))
+                        {
+                            connectedDevice = selectedDevice;
+                            UpdateButtonStates();
+                            MessageBox.Show("We paired!");
+                        }
+                        else
+                        {
+                            connectedDevice = null;
+                            UpdateButtonStates();
+                            MessageBox.Show("Failed to pair!");
+                        }
                     }
                 }
             }
             else
             {
-                MessageBox.Show("Select a Device to Pair");
+                MessageBox.Show("Select a Device to Connect");
             }
-            
+
         }
 
         
@@ -139,9 +214,16 @@ namespace Bluetooth_List_Forms
         #region Send File
         private async void button3_Click(object sender, EventArgs e)
         {
-            if (this.listViewDevices.SelectedIndices.Count == 0)
+            if (connectedDevice == null || this.listViewDevices.SelectedIndices.Count == 0)
             {
-                MessageBox.Show("Please select a device.");
+                MessageBox.Show("Please connect to a device first.");
+                return;
+            }
+
+            BluetoothDeviceInfo device = devices[listViewDevices.SelectedIndices[0]];
+            if (!Equals(device.DeviceAddress, connectedDevice.DeviceAddress))
+            {
+                MessageBox.Show("Please click Connect for the selected device first.");
                 return;
             }
 
@@ -156,19 +238,34 @@ namespace Bluetooth_List_Forms
                 filePath = openFileDialog.FileName;
             }
 
-            BluetoothDeviceInfo device = devices[listViewDevices.SelectedIndices[0]];
+            string fileName = Path.GetFileName(filePath);
+            bool isTransferring = true;
+
+            button1.Enabled = false;
+            button2.Enabled = false;
             button3.Enabled = false;
             progressBar1.Value = 0;
+            labelTransferStatus.Text = $"Transferring '{fileName}'... 0%";
 
             // Progress<T> automatically marshals callbacks onto the WinForms UI thread
             IProgress<int> progress = new Progress<int>(percent =>
             {
+                if (!isTransferring)
+                {
+                    return;
+                }
+
                 progressBar1.Value = percent;
+                labelTransferStatus.Text = $"Transferring '{fileName}'... {percent}%";
             });
 
             try
             {
                 string errorMessage = await Task.Run(() => SendFileWithProgress(device, filePath, progress));
+                isTransferring = false;
+                progressBar1.Value = 0;
+                labelTransferStatus.Text = string.Empty;
+
                 if (errorMessage != null)
                 {
                     System.Diagnostics.Debug.WriteLine(errorMessage);
@@ -181,12 +278,20 @@ namespace Bluetooth_List_Forms
             }
             catch (Exception ex)
             {
+                isTransferring = false;
+                progressBar1.Value = 0;
+                labelTransferStatus.Text = string.Empty;
+
                 System.Diagnostics.Debug.WriteLine(ex.ToString());
                 MessageBox.Show($"Failed to send file: {ex.Message}");
             }
             finally
             {
-                button3.Enabled = true;
+                isTransferring = false;
+                progressBar1.Value = 0;
+                labelTransferStatus.Text = string.Empty;
+                button1.Enabled = true;
+                UpdateButtonStates();
             }
         }
 
